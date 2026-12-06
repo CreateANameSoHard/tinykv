@@ -1,5 +1,6 @@
 package storage
 
+// a abstract for operations
 // Modify is a single modification to TinyKV's underlying storage.
 type Modify struct {
 	Data interface{}
