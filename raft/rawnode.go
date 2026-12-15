@@ -36,6 +36,9 @@ type SoftState struct {
 // Ready encapsulates the entries and messages that are ready to read,
 // be saved to stable storage, committed or sent to other peers.
 // All fields in Ready are read-only.
+//
+// use for Raft return the issues that should handle by upper application
+// such as send messages, persist etc.
 type Ready struct {
 	// The current volatile state of a Node.
 	// SoftState will be nil if there is no update.
@@ -68,14 +71,22 @@ type Ready struct {
 
 // RawNode is a wrapper of Raft.
 type RawNode struct {
-	Raft *Raft
-	// Your Data Here (2A).
+	Raft       *Raft
+	prevHardSt pb.HardState
+	prevSoftSt SoftState
 }
 
 // NewRawNode returns a new RawNode given configuration and a list of raft peers.
 func NewRawNode(config *Config) (*RawNode, error) {
-	// Your Code Here (2A).
-	return nil, nil
+	r := newRaft(config)
+	rn := &RawNode{Raft: r}
+	hs, _, err := config.Storage.InitialState()
+	if err != nil {
+		return nil, err
+	}
+	rn.prevHardSt = hs
+	rn.prevSoftSt = SoftState{Lead: r.Lead, RaftState: r.State}
+	return rn, nil
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -142,20 +153,71 @@ func (rn *RawNode) Step(m pb.Message) error {
 
 // Ready returns the current point-in-time state of this RawNode.
 func (rn *RawNode) Ready() Ready {
-	// Your Code Here (2A).
-	return Ready{}
+	r := rn.Raft
+	rd := Ready{
+		Entries:          r.RaftLog.unstableEntries(),
+		CommittedEntries: r.RaftLog.nextEnts(),
+	}
+	// there are msgs should send from raft
+	if len(r.msgs) > 0 {
+		rd.Messages = r.msgs
+		r.msgs = nil
+	}
+	// only update the hardSt and SoftSt when state updated
+	hs := pb.HardState{Term: r.Term, Vote: r.Vote, Commit: r.RaftLog.committed}
+	if !isHardStateEqual(hs, rn.prevHardSt) {
+		rd.HardState = hs
+	}
+	if r.Lead != rn.prevSoftSt.Lead || r.State != rn.prevSoftSt.RaftState {
+		rd.SoftState = &SoftState{Lead: r.Lead, RaftState: r.State}
+	}
+	if r.RaftLog.pendingSnapshot != nil {
+		rd.Snapshot = *r.RaftLog.pendingSnapshot
+	}
+	return rd
 }
 
 // HasReady called when RawNode user need to check if any Ready pending.
 func (rn *RawNode) HasReady() bool {
-	// Your Code Here (2A).
-	return false
+	r := rn.Raft
+	if !isHardStateEqual(pb.HardState{Term: r.Term, Vote: r.Vote, Commit: r.RaftLog.committed}, rn.prevHardSt) {
+		return true
+	}
+	if r.Lead != rn.prevSoftSt.Lead || r.State != rn.prevSoftSt.RaftState {
+		return true
+	}
+	if len(r.RaftLog.unstableEntries()) > 0 || len(r.RaftLog.nextEnts()) > 0 {
+		return true
+	}
+	return len(r.msgs) > 0 || r.RaftLog.pendingSnapshot != nil
 }
 
 // Advance notifies the RawNode that the application has applied and saved progress in the
 // last Ready results.
+//
+// interact with raft, tell to it that Ready's issues had been solved,so raft could
+// use Ready object to update status like commitIndex, pending snapshot etc
 func (rn *RawNode) Advance(rd Ready) {
-	// Your Code Here (2A).
+	r := rn.Raft
+	if !IsEmptyHardState(rd.HardState) {
+		rn.prevHardSt = rd.HardState
+	}
+	if rd.SoftState != nil {
+		rn.prevSoftSt = *rd.SoftState
+	}
+	if n := len(rd.Entries); n > 0 {
+		r.RaftLog.stabled = rd.Entries[n-1].Index
+	}
+	if n := len(rd.CommittedEntries); n > 0 {
+		r.RaftLog.applied = rd.CommittedEntries[n-1].Index
+	}
+	if !IsEmptySnap(&rd.Snapshot) {
+		r.RaftLog.pendingSnapshot = nil
+	}
+	// maybeCompact checks whether the storage has compacted the log.
+	// If so, it updates the offset of the in-memory log entries and removes
+	// entries that are no longer needed.
+	r.RaftLog.maybeCompact()
 }
 
 // GetProgress return the Progress of this node and its peers, if this
